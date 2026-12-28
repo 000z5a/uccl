@@ -45,7 +45,6 @@ struct uccl_engine {
 struct uccl_conn {
   uint64_t conn_id;
   uccl_engine* engine;
-  int sock_fd;               // Keep for backward compatibility
   std::string oob_conn_key;  // For epoll-based notifications
   std::thread* listener_thread;
   bool listener_running;
@@ -200,7 +199,6 @@ uccl_conn_t* uccl_engine_connect(uccl_engine_t* engine, char const* ip_addr,
   bool ok;
   if (use_ipc) {
     ok = engine->endpoint->connect_local(remote_bdf, conn_id, same_process);
-    conn->sock_fd = -1;
     // Cross-process local: connect_local doesn't establish OOB, so create a
     // standalone OOB client for notification delivery.
     if (ok && !same_process) {
@@ -221,11 +219,8 @@ uccl_conn_t* uccl_engine_connect(uccl_engine_t* engine, char const* ip_addr,
     // Remote inter-node: use RDMA/NCCL network connection.
     ok = engine->endpoint->connect(std::string(ip_addr), 0, remote_port,
                                    conn_id);
-    if (ok) {
-      conn->sock_fd = engine->endpoint->get_sock_fd(conn_id);
-      if (!is_nccl_transport()) {
-        conn->oob_conn_key = engine->endpoint->get_oob_conn_key(conn_id);
-      }
+    if (ok && !is_nccl_transport()) {
+      conn->oob_conn_key = engine->endpoint->get_oob_conn_key(conn_id);
     }
   }
 
@@ -260,7 +255,6 @@ uccl_conn_t* uccl_engine_accept(uccl_engine_t* engine, char* ip_addr_buf,
   std::strncpy(ip_addr_buf, ip_addr.c_str(), ip_addr_buf_len);
   *remote_gpu_idx = gpu_idx;
   conn->conn_id = conn_id;
-  conn->sock_fd = engine->endpoint->get_sock_fd(conn_id);
   if (!is_nccl_transport()) {
     conn->oob_conn_key = engine->endpoint->get_oob_conn_key(conn_id);
   }
@@ -527,11 +521,6 @@ int uccl_engine_stop_listener(uccl_conn_t* conn) {
   }
 
   conn->listener_running = false;
-
-  if (conn->sock_fd >= 0) {
-    close(conn->sock_fd);
-    conn->sock_fd = -1;
-  }
 
   if (conn->listener_thread && conn->listener_thread->joinable()) {
     auto future = std::async(std::launch::async,

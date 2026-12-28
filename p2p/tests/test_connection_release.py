@@ -15,6 +15,7 @@ DOUBLES = r"""
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <future>
 #include <iostream>
 #include <memory>
@@ -24,6 +25,8 @@ DOUBLES = r"""
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include <fcntl.h>
+#include <unistd.h>
 
 thread_local bool inside_python = true;
 std::promise<void> waiter_polled;
@@ -56,17 +59,22 @@ struct Endpoint {
   bool remove_during_connect = false;
   int dials = 0;
   bool connect(std::string, int, int, uint64_t&);
+  // The transport owns the socket it reports, and closes it itself.
+  int transport_fd = -1;
+  int get_sock_fd(uint64_t) { return transport_fd; }
+  void start_passive_accept() {}
+  bool accept(std::string&, int&, uint64_t& id);
+  std::string get_oob_conn_key(uint64_t) { return ""; }
 };
 struct uccl_engine { Endpoint* endpoint; };
-struct uccl_conn { uint64_t conn_id; uccl_engine* engine; };
-typedef uccl_conn uccl_conn_t;
+typedef uccl_engine uccl_engine_t;
+bool is_nccl_transport() { return false; }
 
 int rings_detached = 0;
 std::vector<uint64_t> closed_peers;
 namespace uccl {
 void detach_shared_ring(void*, int, size_t) { ++rings_detached; }
 }
-void uccl_engine_stop_listener(uccl_conn_t*) {}
 void uccl_remove_peer(Endpoint* endpoint, uint64_t peer_id) {
   // Other connections must be able to start transfers while QPs are closed.
   assert(std::async(std::launch::async, [&] {
@@ -95,6 +103,17 @@ bool Endpoint::connect(std::string, int, int, uint64_t& id) {
   conn_id_to_conn_[id] = make_conn(network(id + 5));
   return true;
 }
+bool Endpoint::accept(std::string&, int&, uint64_t& id) {
+  id = 9;
+  conn_id_to_conn_[id] = make_conn(network(10));
+  return true;
+}
+uccl_conn* new_conn(uint64_t id, uccl_engine* engine) {
+  auto* conn = new uccl_conn{};
+  conn->conn_id = id;
+  conn->engine = engine;
+  return conn;
+}
 int main() {
   Endpoint endpoint;
   uccl_engine engine{&endpoint};
@@ -104,7 +123,7 @@ int main() {
   // A transfer in flight keeps the removed connection's peer open.
   conns[1] = endpoint.make_conn(network(7));
   auto transfer = conns.at(1);
-  uccl_engine_conn_destroy(new uccl_conn{1, &engine});
+  uccl_engine_conn_destroy(new_conn(1, &engine));
   assert(conns.empty() && closed_peers.empty());
   transfer.reset();
   assert(closed_peers == Peers{7});
@@ -121,7 +140,7 @@ int main() {
     std::cerr << "Expected one loopback dial for both transfers\n";
     return 1;
   }
-  uccl_engine_conn_destroy(new uccl_conn{2, &engine});
+  uccl_engine_conn_destroy(new_conn(2, &engine));
   assert(conns.empty() && rings_detached == 1);
   assert((closed_peers == Peers{7, 8}));
 
@@ -142,24 +161,44 @@ int main() {
     return 1;
   }
 
+  // Destroying a connection leaves the transport's file descriptor alone.
+  endpoint.transport_fd = open("/dev/null", O_RDONLY);
+  assert(endpoint.transport_fd >= 0);
+  char ip[16] = {};
+  int gpu = 0;
+  uccl_conn* accepted = uccl_engine_accept(&engine, ip, sizeof(ip), &gpu);
+  assert(accepted && uccl_engine_start_listener(accepted) == 0);
+  uccl_engine_conn_destroy(accepted);
+  assert(conns.empty() && closed_peers.back() == 10);
+  if (fcntl(endpoint.transport_fd, F_GETFD) < 0) {
+    std::cerr << "Destroying a connection closed the transport's fd\n";
+    return 1;
+  }
+  close(endpoint.transport_fd);
+
   uccl_engine_conn_destroy(nullptr);
 }
 """
 
 
-def _function(path, signature):
+def _function(path, signature, end="\n}\n"):
     text = (ROOT / path).read_text()
     start = text.index(signature)
-    return text[start : text.index("\n}\n", start) + 3]
+    return text[start : text.index(end, start) + len(end)]
 
 
 class ConnectionReleaseTests(unittest.TestCase):
     def test_peer_is_closed_after_its_last_transfer(self):
         source = (
             DOUBLES
+            + _function("p2p/uccl_engine.cc", "struct uccl_conn {", "\n};\n")
+            + "typedef uccl_conn uccl_conn_t;\n"
             + _function("p2p/engine.cc", "std::shared_ptr<Conn> Endpoint::make_conn(")
             + _function("p2p/engine.cc", "bool Endpoint::connect_loopback(")
             + _function("p2p/engine.cc", "bool Endpoint::remove_remote_endpoint(")
+            + _function("p2p/uccl_engine.cc", "uccl_conn_t* uccl_engine_accept(")
+            + _function("p2p/uccl_engine.cc", "int uccl_engine_start_listener(")
+            + _function("p2p/uccl_engine.cc", "int uccl_engine_stop_listener(")
             + _function("p2p/uccl_engine.cc", "void uccl_engine_conn_destroy(")
             + CHECKS
         )
